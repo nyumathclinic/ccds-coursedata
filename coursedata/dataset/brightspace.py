@@ -2,7 +2,6 @@
 
 from datetime import datetime, timezone
 import json
-import os
 import shutil
 from pathlib import Path
 from typing import Annotated, Optional
@@ -17,7 +16,7 @@ except ImportError:
     BRIGHTSPACE_AVAILABLE = False
 
 from coursedata.config import BRIGHTSPACE_CONFIG, RAW_DATA_DIR
-from ._utils import d8, get_password, get_sso_credentials
+from ._utils import _write_json, d8, get_password, get_sso_credentials
 
 app = typer.Typer(help="Fetch data from Brightspace.")
 
@@ -172,14 +171,6 @@ def _quiz_fetch_reason(
     if deadline is not None and deadline <= now and _parse_time(entry["fetched_at"]) < deadline:
         return "past due"
     return None
-
-
-def _write_json(path: Path, data) -> None:
-    """Write JSON atomically, so an interrupted run never leaves a truncated file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False, default=str))
-    os.replace(tmp, path)
 
 
 def _quizzes_impl(

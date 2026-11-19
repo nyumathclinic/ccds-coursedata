@@ -29,6 +29,7 @@ from . import enrollment as _enrollment
 from . import gmail as _gmail
 from . import gradescope as _gradescope
 from . import photo_rosters as _photo_rosters
+from . import polleverywhere as _polleverywhere
 from . import sections as _sections
 from . import webassign as _webassign
 
@@ -77,6 +78,7 @@ def get_callback(
             ("gradescope", _gradescope.run_all),
             ("edstem", _edstem.run_all),
             ("webassign", _webassign.run_all),
+            ("polleverywhere", _polleverywhere.run_all),
         ]
         with Progress(
             SpinnerColumn(),
@@ -95,6 +97,7 @@ get_app.add_typer(_drive.app, name="drive")
 get_app.add_typer(_gradescope.app, name="gradescope")
 get_app.add_typer(_edstem.app, name="edstem")
 get_app.add_typer(_webassign.app, name="webassign")
+get_app.add_typer(_polleverywhere.app, name="polleverywhere")
 get_app.command("aim")(_aim.aim_cmd)  # per exam / scheduled, so not in the bare `get`
 
 app.add_typer(get_app, name="get")
@@ -554,6 +557,7 @@ def daily(
         "get.gradescope": lambda: _gradescope.run_all(headless=headless),
         "get.edstem": lambda: _edstem.run_all(headless=headless),
         "get.webassign": lambda: _webassign.run_all(headless=headless),
+        "get.polleverywhere": lambda: _polleverywhere.run_all(headless=headless),
         "process.enrollment": _enrollment.process_all,
         "process.gmail-filters": _gmail.process_all,
         "process.engagement": _engagement.process_all,

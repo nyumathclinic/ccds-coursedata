@@ -1,7 +1,9 @@
 """Shared utilities for the dataset CLI."""
 
 from datetime import date
+import json
 import os
+from pathlib import Path
 import subprocess
 from typing import Optional
 
@@ -54,3 +56,11 @@ def get_sso_credentials() -> tuple[Optional[str], Optional[str]]:
             )
 
     return username, password
+
+
+def _write_json(path: Path, data) -> None:
+    """Write JSON atomically, so an interrupted run never leaves a truncated file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False, default=str))
+    os.replace(tmp, path)
