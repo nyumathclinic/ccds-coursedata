@@ -360,7 +360,8 @@ def template(tmp_path_factory) -> Template:
     doc = pymupdf.open()
     cover = doc.new_page(width=612, height=792)
     cover.insert_image(pymupdf.Rect(450, 40, 560, 150), stream=_png(_aztec("t1-A.qns")))
-    for y, label in ((200, "Name:"), (260, "NetID:")):
+    # Use the configured labels: a project may override them (e.g. 0120 labels the ID box "NetID").
+    for y, label in ((200, artifacts.COVER_LABELS["name"]), (260, artifacts.COVER_LABELS["id"])):
         cover.draw_rect(pymupdf.Rect(72, y, 540, y + 40), color=(0, 0, 0), width=1)
         cover.insert_text((78, y + 24), label, fontsize=12)
     bubble = doc.new_page(width=612, height=792)
@@ -371,7 +372,10 @@ def template(tmp_path_factory) -> Template:
             cv2.BORDER_CONSTANT, value=255,
         )  # fmt: skip
         bubble.insert_image(pymupdf.Rect(x, y, x + 60, y + 60), stream=_png(marker))
-    for y, label in ((150, "Name"), (210, "ID")):
+    for y, label in (
+        (150, artifacts.BUBBLESHEET_LABELS["name"]),
+        (210, artifacts.BUBBLESHEET_LABELS["id"]),
+    ):
         bubble.draw_rect(pymupdf.Rect(72, y, 540, y + 40), color=(0, 0, 0), width=1)
         bubble.insert_text((78, y + 24), label, fontsize=12)
     doc.save(path)
