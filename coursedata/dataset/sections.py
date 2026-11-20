@@ -19,13 +19,14 @@ from nyu_colors import DEEP_VIOLET, LIGHT_GRAY, LIGHT_VIOLET2, MEDIUM_GRAY2, NYU
 import pandas as pd
 
 from coursedata.config import (
-    PROJ_ROOT,
+    INTERIM_DATA_DIR,
     PROCESSED_DATA_DIR,
+    PROJ_ROOT,
     RAW_DATA_DIR,
     REPORTS_DIR,
     SECTIONS_DASHBOARD_CONFIG,
 )
-
+from coursedata.enrollment import find_roster_files
 
 DEFAULT_FIELD_MAP = {
     "section": ["section", "section_number", "class_section"],
@@ -182,6 +183,41 @@ def _snapshot_from_path(path: Path) -> str:
     return date.today().isoformat()
 
 
+_SECTION_FROM_ROSTER_STEM_RE = re.compile(r"_(\d{2,4})_\d{4}$")
+
+
+def _withdrawn_counts(snapshot_date: str, rosters_dir: Path | None = None) -> dict[str, int]:
+    """Count withdrawn students per section from the Albert roster CSVs.
+
+    Albert's class-details ``enrollment_total`` still includes students who withdrew (W),
+    so the count comes from the rosters instead: a row whose ``Status Notes`` is
+    ``Withdrawn`` (the same rule the enrollment reports use). For each section, the
+    latest roster dated on or before ``snapshot_date`` is used (or the newest roster if
+    none is that old). Sections with no roster are left out of the result.
+    """
+    if rosters_dir is None:
+        rosters_dir = INTERIM_DATA_DIR / "albert" / "rosters"
+    if not rosters_dir.is_dir():
+        logger.warning(f"No roster directory at {rosters_dir}; withdrawn counts unavailable")
+        return {}
+
+    counts: dict[str, int] = {}
+    for stem, roster_files in find_roster_files(rosters_dir).items():
+        match = _SECTION_FROM_ROSTER_STEM_RE.search(stem)
+        if not match or not roster_files:
+            continue
+        eligible = [rf for rf in roster_files if rf[0] <= snapshot_date]
+        _, csv_file = (eligible or roster_files)[-1]
+        try:
+            df = pd.read_csv(csv_file, dtype=str)
+        except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError) as e:
+            logger.warning(f"Could not read roster {csv_file}: {e}")
+            continue
+        notes = df.get("Status Notes", pd.Series(dtype=str)).fillna("").str.strip()
+        counts[match.group(1)] = int(notes.eq("Withdrawn").sum())
+    return counts
+
+
 def _normalize_rows(raw_rows: list[dict], snapshot_date: str) -> pd.DataFrame:
     field_map = _coalesce_field_map()
     records = []
@@ -226,6 +262,7 @@ def _normalize_rows(raw_rows: list[dict], snapshot_date: str) -> pd.DataFrame:
                 "meeting_times",
                 "capacity",
                 "enrolled",
+                "withdrawn",
                 "waitlist_count",
                 "waitlist_capacity",
                 "status",
@@ -258,6 +295,13 @@ def _process_impl(
         raise ValueError("Expected class_details JSON top-level object to be a list")
 
     df = _normalize_rows(raw_data, snapshot_date=snapshot_date)
+    withdrawn = _withdrawn_counts(snapshot_date)
+    if not df.empty:
+        df.insert(
+            df.columns.get_loc("enrolled") + 1,
+            "withdrawn",
+            df["section"].map(withdrawn).astype("Int64"),
+        )
     output_dir.mkdir(parents=True, exist_ok=True)
     csv_path = output_dir / "sections.csv"
     json_path = output_dir / "sections.json"
@@ -331,7 +375,7 @@ def _render_dashboard_html(df: pd.DataFrame, title: str) -> str:
       <thead>
         <tr>
                     <th>Section</th><th>Type</th><th>Instructor</th><th>Location</th><th>Meeting Times</th>
-                    <th>Capacity</th><th>Enrolled</th><th>Waitlist</th><th>Waitlist Cap</th><th>Status</th>
+                    <th>Capacity</th><th>Enrolled</th><th>Withdrawn</th><th>Waitlist</th><th>Waitlist Cap</th><th>Status</th>
         </tr>
       </thead>
       <tbody id=\"rows\"></tbody>
@@ -352,6 +396,7 @@ def _render_dashboard_html(df: pd.DataFrame, title: str) -> str:
           <td>${{r.meeting_times ?? ''}}</td>
           <td>${{r.capacity ?? ''}}</td>
           <td>${{r.enrolled ?? ''}}</td>
+          <td>${{r.withdrawn ?? ''}}</td>
                     <td>${{r.waitlist_count ?? ''}}</td>
                     <td>${{r.waitlist_capacity ?? ''}}</td>
           <td>${{r.status ?? ''}}</td>
@@ -400,6 +445,8 @@ def _reports_impl(
         df["section_type"] = ""
     if "waitlist_capacity" not in df.columns:
         df["waitlist_capacity"] = pd.NA
+    if "withdrawn" not in df.columns:
+        df["withdrawn"] = pd.NA
 
     snapshot = "latest"
     if "snapshot_date" in df.columns and not df.empty:
@@ -437,6 +484,9 @@ def _reports_impl(
     total_lecture_enrolled = (
         int(df.loc[lecture_mask, "enrolled"].fillna(0).sum()) if "enrolled" in df.columns else 0
     )
+    total_lecture_withdrawn = int(
+        pd.to_numeric(df.loc[lecture_mask, "withdrawn"], errors="coerce").fillna(0).sum()
+    )
     total_waitlist = (
         int(df["waitlist_count"].fillna(0).sum()) if "waitlist_count" in df.columns else 0
     )
@@ -453,6 +503,7 @@ def _reports_impl(
         f"- Sections: {total_sections}",
         f"- Capacity: {total_capacity}",
         f"- Lecture Enrolled: {total_lecture_enrolled}",
+        f"- Lecture Withdrawn: {total_lecture_withdrawn}",
         f"- Waitlist: {total_waitlist}",
         f"- Waitlist Capacity: {total_waitlist_capacity}",
         "",
