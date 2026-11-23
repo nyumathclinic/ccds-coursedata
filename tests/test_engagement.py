@@ -88,6 +88,11 @@ def test_unsynced_items_have_no_positive_score():
     assert engagement._unsynced_item_columns(grades, []) == []
 
 
+def test_item_exempt_for_everyone_is_not_unsynced():
+    grades = pd.DataFrame({"Username": ["a", "b"], PAST_POLL: ["Exempt", "Exempt"]})
+    assert engagement._unsynced_item_columns(grades, ["Participation Data - PollEverywhere"]) == []
+
+
 def test_unsynced_items_error_names_items():
     err = engagement.UnsyncedItemsError("gradebook", [TODAY_POLL])
     assert "2026-11-06 Polls - Participation" in str(err)

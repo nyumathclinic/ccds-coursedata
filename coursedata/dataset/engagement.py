@@ -323,15 +323,21 @@ def _unsynced_item_columns(
 
     Blank and non-numeric entries (e.g. ``Exempt``) are ignored, so an item
     with every score 0 or blank is reported. A wholly blank item is reported
-    too.
+    too. An item exempted for everyone (no numeric score, not all blank) is
+    deliberately unscored, so it is not reported.
     """
     unsynced = []
     for col in grades.columns:
         if not any(f"Category:{cat} " in col for cat in categories):
             continue
         scores = pd.to_numeric(grades[col], errors="coerce")
-        if not (scores > 0).any():
-            unsynced.append(col)
+        if (scores > 0).any():
+            continue
+        text = grades[col].astype(str).str.strip().str.lower()
+        blank = grades[col].isna() | text.isin({"", "nan", "none", "-"})
+        if scores.isna().all() and not blank.all():
+            continue  # e.g. Exempt for every student
+        unsynced.append(col)
     return unsynced
 
 
