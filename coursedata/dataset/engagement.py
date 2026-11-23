@@ -50,6 +50,11 @@ Configuration schema (pyproject.toml)
     # title_dates: an item whose name starts with YYYY-MM-DD (e.g.
     # "2026-11-03 Polls - Participation") is due on that date.
     title_dates = true
+    # Optional: categories whose items are synced from elsewhere (e.g. Poll
+    # Everywhere → Brightspace). A due item in one of them with no positive
+    # score for any student is taken as not yet synced, and processing stops
+    # with exit status 3 (UNSYNCED_EXIT_CODE) instead of counting it as 0.
+    require_scores = ["Participation Data - PollEverywhere"]
 
     # Column specifications – one table per output column:
     [[tool.coursedata.engagement.columns]]
@@ -293,6 +298,43 @@ def _resolve_config_path(raw: str, default_base: Path) -> Path:
 _TITLE_DATE = re.compile(r"^(\d{4}-\d{2}-\d{2})\b")
 
 
+UNSYNCED_EXIT_CODE = 3
+"""Exit status of ``process engagement`` when a required item looks unsynced."""
+
+
+class UnsyncedItemsError(ValueError):
+    """Due gradebook items that have no positive score for any student."""
+
+    def __init__(self, source: str, columns: list[str]):
+        self.source = source
+        self.columns = columns
+        names = ", ".join(_item_name(c) for c in columns)
+        super().__init__(
+            f"{source}: no student has a positive score on {names}; "
+            "the scores have probably not reached the gradebook yet"
+        )
+
+
+def _unsynced_item_columns(
+    grades: "pd.DataFrame",  # type: ignore[name-defined]  # noqa: F821
+    categories: list[str],
+) -> list[str]:
+    """Columns in *categories* where no student has a positive score.
+
+    Blank and non-numeric entries (e.g. ``Exempt``) are ignored, so an item
+    with every score 0 or blank is reported. A wholly blank item is reported
+    too.
+    """
+    unsynced = []
+    for col in grades.columns:
+        if not any(f"Category:{cat} " in col for cat in categories):
+            continue
+        scores = pd.to_numeric(grades[col], errors="coerce")
+        if not (scores > 0).any():
+            unsynced.append(col)
+    return unsynced
+
+
 def _item_name(col: str) -> str:
     """The gradebook item name in a Brightspace export header.
 
@@ -405,6 +447,9 @@ def _load_source(
             )
             source.grades = source.grades.drop(columns=future_cols)
             source.data = source.grades.copy()
+        if required := source_cfg.get("require_scores", []):
+            if unsynced := _unsynced_item_columns(source.grades, required):
+                raise UnsyncedItemsError(name, unsynced)
         if categories:
             transformer = GradebookTransformer(source)
             transformer.add_category_metrics(categories)
@@ -862,6 +907,9 @@ def _process_impl(
     for src_name, src_cfg in source_cfgs.items():
         try:
             source, _, cat_meta = _load_source(src_name, src_cfg, now=now)
+        except UnsyncedItemsError as exc:
+            logger.error(str(exc))
+            raise typer.Exit(code=UNSYNCED_EXIT_CODE)
         except FileNotFoundError as exc:
             logger.warning(f"Skipping source '{src_name}': {exc}")
             continue

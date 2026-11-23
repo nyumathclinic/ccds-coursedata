@@ -71,3 +71,23 @@ def test_denominators_subtract_unprefixed_base_gradebook_exemptions():
         {"gradebook": {cat: {"active_items": 18}}},
     )
     assert merged["gradebook_Participation_Data___PollEverywhere_denominator"].tolist() == [18, 16]
+
+
+def test_unsynced_items_have_no_positive_score():
+    grades = pd.DataFrame(
+        {
+            "Username": ["a", "b", "c"],
+            PAST_POLL: ["1", "0", "Exempt"],  # synced
+            TODAY_POLL: ["0", "0", "Exempt"],  # all zero: not synced yet
+            UNDATED: [None, None, None],  # wholly blank
+            PAST_QUIZ: ["0", "0", "0"],  # outside the required category
+        }
+    )
+    unsynced = engagement._unsynced_item_columns(grades, ["Participation Data - PollEverywhere"])
+    assert unsynced == [TODAY_POLL, UNDATED]
+    assert engagement._unsynced_item_columns(grades, []) == []
+
+
+def test_unsynced_items_error_names_items():
+    err = engagement.UnsyncedItemsError("gradebook", [TODAY_POLL])
+    assert "2026-11-06 Polls - Participation" in str(err)
