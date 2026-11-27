@@ -167,3 +167,63 @@ def test_upload_engagement_refuses_stale_scores(tmp_path, monkeypatch, fake_brig
     with pytest.raises(typer.Exit):
         tasks.upload_engagement(csv_path=csv)
     assert fake_brightspace == []
+
+
+# --- sync-polleverywhere-assignments: which polls to re-sync -----------------
+
+from dataclasses import dataclass as _dataclass
+from datetime import date as _date
+
+
+@_dataclass
+class _Poll:
+    name: str
+    last_grade_sync: object = None
+
+
+_TODAY = _date(2026, 11, 27)
+
+
+@pytest.mark.parametrize(
+    "name, last_sync, expected",
+    [
+        # not run yet
+        ("2026-12-01 Polls", None, False),
+        # within the resync window: synced even if already synced
+        ("2026-11-24 Polls", _datetime(2026, 11, 27, 6, 24), True),
+        ("2026-11-20 Polls", _datetime(2026, 11, 21, 9, 0), True),
+        ("2026-11-27 Polls", None, True),
+        # older and synced after the poll day: skipped
+        ("2026-11-19 Polls", _datetime(2026, 11, 20, 6, 4), False),
+        ("2026-09-03 Polls", _datetime(2026, 11, 27, 6, 24), False),
+        # older but never synced, or synced only on the poll day: synced
+        ("2026-09-03 Polls", None, True),
+        ("2026-11-19 Polls", _datetime(2026, 11, 19, 23, 0), True),
+        # undated or unparseable: synced to be safe
+        ("Midterm review", _datetime(2026, 11, 1, 9, 0), True),
+        ("2026-13-40 Polls", _datetime(2026, 11, 1, 9, 0), True),
+    ],
+)
+def test_should_sync_poll(name, last_sync, expected):
+    assert tasks._should_sync_poll(_Poll(name, last_sync), _TODAY, 7) is expected
+
+
+def test_sync_polleverywhere_passes_select_unless_all(monkeypatch):
+    calls = []
+
+    class FakeClient:
+        def fetch_class(self, cid, headless=True):
+            return type("C", (), {"id": cid, "name": "Test"})()
+
+        def sync_all_assignments_to_lms(self, cls, headless=True, select=None):
+            calls.append(select)
+            return []
+
+    monkeypatch.setattr(tasks, "POLLEVERYWHERE_AVAILABLE", True)
+    monkeypatch.setattr(tasks, "PollEverywhereClient", FakeClient, raising=False)
+    monkeypatch.setattr(tasks, "POLLEVERYWHERE_CONFIG", {"courses": ["1"], "sync": {"resync_days": 7}})
+
+    tasks.sync_polleverywhere_assignments(courses=None, all_assignments=False)
+    tasks.sync_polleverywhere_assignments(courses=None, all_assignments=True)
+    assert callable(calls[0]) and calls[1] is None
+    assert calls[0](_Poll("2026-01-01 Polls", _datetime(2026, 1, 2))) is False

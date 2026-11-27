@@ -402,6 +402,33 @@ def upload_engagement(
         logger.success(f"Descriptions stamped: {stamp}")
 
 
+_POLL_TITLE_DATE = re.compile(r"^(\d{4}-\d{2}-\d{2})\b")
+
+
+def _should_sync_poll(assignment, today: date, resync_days: int) -> bool:
+    """Whether a Poll Everywhere assignment needs its grades synced to the LMS.
+
+    Each sync queues a passback that Poll Everywhere runs in the background, so
+    re-syncing old polls delays the new ones. The poll's date is the leading
+    YYYY-MM-DD in its name. Sync a poll dated within ``resync_days`` of
+    ``today``, or an older one with no sync after its date. Skip polls not yet
+    run (dated after today). Sync undated assignments, to be safe.
+    """
+    m = _POLL_TITLE_DATE.match(assignment.name)
+    if not m:
+        return True
+    try:
+        poll_date = date.fromisoformat(m.group(1))
+    except ValueError:
+        return True
+    if poll_date > today:
+        return False
+    if (today - poll_date).days <= resync_days:
+        return True
+    last = assignment.last_grade_sync
+    return last is None or last.date() <= poll_date
+
+
 @app.command("sync-polleverywhere-assignments")
 def sync_polleverywhere_assignments(
     courses: Annotated[
@@ -410,9 +437,19 @@ def sync_polleverywhere_assignments(
             help="Overrides the class IDs from pyproject.toml; if omitted, uses tool.coursedata.polleverywhere.courses",
         ),
     ] = None,
+    all_assignments: Annotated[
+        bool,
+        typer.Option(
+            "--all",
+            help="Sync every eligible assignment, including old ones already synced and ones not yet run",
+        ),
+    ] = False,
 ):
-    """Sync all eligible Poll Everywhere assignments to the LMS for configured courses.
+    """Sync Poll Everywhere assignments that need it to the LMS for configured courses.
 
+    By default only polls dated within the last ``resync_days`` days
+    ([tool.coursedata.polleverywhere.sync], default 7), and older polls never
+    synced since their date, are synced; ``--all`` syncs everything.
     Reads class IDs from [tool.coursedata.polleverywhere] in pyproject.toml unless overridden.
     Requires prior authentication via `edubag polleverywhere authenticate`.
     """
@@ -427,13 +464,17 @@ def sync_polleverywhere_assignments(
         )
         raise typer.Exit(code=1)
 
+    resync_days = int((POLLEVERYWHERE_CONFIG.get("sync") or {}).get("resync_days", 7))
+    today = date.today()
+    select = None if all_assignments else (lambda a: _should_sync_poll(a, today, resync_days))
+
     success = 0
     for cid in course_ids:
         try:
             logger.info(f"Syncing Poll Everywhere assignments for class {cid}...")
             client = PollEverywhereClient()
             cls = client.fetch_class(int(cid), headless=True)
-            synced = client.sync_all_assignments_to_lms(cls, headless=True)
+            synced = client.sync_all_assignments_to_lms(cls, headless=True, select=select)
             logger.success(f"Synced {len(synced)} assignment(s) for class {cls.id} ({cls.name}).")
             for assignment in synced:
                 logger.info(f"  - {assignment.id}: {assignment.name}")
