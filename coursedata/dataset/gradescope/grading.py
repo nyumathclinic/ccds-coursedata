@@ -90,6 +90,9 @@ import pandas as pd
 
 from coursedata.config import GRADESCOPE_CONFIG, PROCESSED_DATA_DIR, RAW_DATA_DIR
 
+from . import spotcheck
+from .spotcheck import SpotCheckConfig
+
 GRADING_CONFIG = GRADESCOPE_CONFIG.get("grading", {})
 RAW_GRADING_DIR = RAW_DATA_DIR / "gradescope" / "grading"
 PROCESSED_GRADING_DIR = PROCESSED_DATA_DIR / "gradescope" / "grading"
@@ -129,6 +132,7 @@ class Exam:
     graders: dict[str, list[str]]
     deadline: Optional[datetime] = None
     homework: dict[str, list[HomeworkProblem]] = field(default_factory=dict)
+    spotcheck: Optional[SpotCheckConfig] = None  # rubric spot checks; see spotcheck.py
 
     @property
     def raw_dir(self) -> Path:
@@ -205,6 +209,10 @@ def load_exam(key: Optional[str] = None) -> Exam:
             )
             for p in ([problems] if isinstance(problems, dict) else problems)
         ]
+    spot = cfg.get("spotcheck")
+    spot = None if spot is None else SpotCheckConfig.from_config(spot, key)
+    if spot is not None and spot.parts is not None and set(spot.parts) - set(names):
+        raise ValueError(f"{where}.spotcheck parts {spot.parts} are not all among the parts {names}")
     return Exam(
         key=key,
         title=str(cfg.get("title") or key),
@@ -213,6 +221,7 @@ def load_exam(key: Optional[str] = None) -> Exam:
         graders=graders,
         deadline=deadline,
         homework=homework,
+        spotcheck=spot,
     )
 
 
@@ -234,8 +243,11 @@ def _get_impl(
     snapshot_dir = exam.raw_dir / started.strftime("%Y-%m-%dT%H%M%S")
 
     containers_by_course: dict[str, list[str]] = {}
+    evaluations: list[str] = []  # containers whose rubric evaluations are fetched for spot checks
     for part in exam.parts:
         containers_by_course.setdefault(part.course, []).extend(part.containers)
+        if exam.spotcheck is not None and exam.spotcheck.checks_part(part.name):
+            evaluations.extend(part.containers)
 
     username, password = _get_gradescope_credentials()
     client = GradescopeClient()
@@ -248,6 +260,7 @@ def _get_impl(
             headless=headless,
             username=username,
             password=password,
+            evaluations=evaluations,
         )
     if homework:
         for course, assignment in sorted({(p.course, p.assignment) for ps in exam.homework.values() for p in ps}):
@@ -340,10 +353,18 @@ def load_snapshot(exam: Exam, snapshot_dir: Path) -> Snapshot:
                 aid = str(v["id"])
                 label = v.get("title") or f"{container['title']} {v.get('version_name') or aid}"
                 version_rows.append(
-                    {"part": part.name, "course": part.course, "container": cid, "assignment_id": aid, "label": label}
+                    {
+                        "part": part.name,
+                        "course": part.course,
+                        "container": cid,
+                        "assignment_id": aid,
+                        "label": label,
+                        "evaluations_zip": v.get("evaluations_zip"),
+                    }
                 )
                 prog = dashboard_progress(v["dashboard"])
                 prog = prog[prog["leaf"]].copy()
+                prog["gs_number"] = prog["number"]  # Gradescope's own numbering, before question_map
                 renumber = part.question_map.get(aid, {})
                 prog["number"] = prog["number"].map(lambda n: renumber.get(n, n))
                 prog["part"] = part.name
@@ -637,6 +658,7 @@ def _process_impl(exam_key: Optional[str] = None, snapshot_dir: Optional[Path] =
     unmatched.to_csv(out / "unmatched.csv", index=False)
     progress.to_csv(out / "progress.csv", index=False)
     stats.to_csv(out / "stats.csv", index=False)
+    spotcheck.process(exam, snap, snapshot_dir, out)
     (out / "snapshot.json").write_text(
         json.dumps({"snapshot": str(snapshot_dir), "fetched_at": snap.fetched_at.isoformat(timespec="seconds")})
     )
@@ -748,8 +770,10 @@ def render_dashboard(
     watch_error: Optional[str] = None,
     now: Optional[datetime] = None,
     public: bool = False,
+    adherence: Optional[pd.DataFrame] = None,
 ) -> str:
-    """The dashboard page. ``public`` leaves out everything that identifies a student."""
+    """The dashboard page. ``public`` leaves out everything that identifies a student, and the
+    rubric spot checks (``adherence``, the grader summary)."""
     now = now or datetime.now().astimezone()
     names = [p.name for p in exam.parts]
     on_roster = students[students["On Roster"]]
@@ -865,9 +889,10 @@ def render_dashboard(
         if public
         else ""
     )
+    adherence_html = "" if public else spotcheck.adherence_section(adherence)
     return _page(
         exam, fetched_at, refresh_seconds, deadline, banners, tiles, progress_table, hists, stats_table,
-        missing_sections, note,
+        missing_sections, note, adherence_html,
     )  # fmt: skip
 
 
@@ -987,6 +1012,7 @@ def _page(
     stats_table: str,
     missing_sections: list[str],
     note: str,
+    adherence: str = "",
 ) -> str:
     return f"""<!doctype html>
 <html lang="en">
@@ -1080,6 +1106,8 @@ Rate is graded per hour over the last {int(RATE_WINDOW.total_seconds() // 60)} m
 <div class="hists">{''.join(hists)}</div>
 {stats_table}
 
+{adherence}
+
 <h2>Missing data</h2>
 {note}
 {''.join(missing_sections)}
@@ -1127,10 +1155,16 @@ def _report_impl(exam_key: Optional[str] = None, refresh_seconds: int = 60) -> P
         watch_error = json.loads(status_path.read_text()).get("last_error")
     fetched_at = datetime.fromisoformat(meta["fetched_at"])
     args = (exam, students, progress, stats, unmatched, fetched_at)
+    summary = spotcheck.read_summary(out) if exam.spotcheck is not None else None
     path = out / "dashboard.html"
     path.write_text(
-        render_dashboard(*args, refresh_seconds=refresh_seconds, watch_error=watch_error), encoding="utf-8"
+        render_dashboard(*args, refresh_seconds=refresh_seconds, watch_error=watch_error, adherence=summary),
+        encoding="utf-8",
     )
+    samples = spotcheck.read_samples(out) if exam.spotcheck is not None else None
+    if samples is not None:
+        checklist = out / "spot_checks.html"  # beside dashboard.html, never under public/
+        checklist.write_text(spotcheck.render_checklist(exam.key, exam.title, samples, fetched_at), encoding="utf-8")
     public = out / "public" / "index.html"
     public.parent.mkdir(exist_ok=True)
     public.write_text(
