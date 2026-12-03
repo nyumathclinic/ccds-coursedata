@@ -99,6 +99,7 @@ def test_run_records_failure_and_continues(tmp_path, monkeypatch):
     notes = []
     monkeypatch.setattr(schedule, "_notify", notes.append)
     monkeypatch.setattr(schedule, "PROJ_ROOT", tmp_path)
+    monkeypatch.setattr(schedule, "is_online", lambda: True)
 
     schedule.run(dry_run=False)
 
@@ -109,3 +110,44 @@ def test_run_records_failure_and_continues(tmp_path, monkeypatch):
     marker.unlink()
     schedule.run(dry_run=False)  # already ran today
     assert not marker.exists()
+
+
+def test_offline_skips_without_recording(tmp_path, monkeypatch):
+    marker = tmp_path / "ran"
+    monkeypatch.setattr(
+        schedule,
+        "_config",
+        {"schedule": [{"name": "job", "days": "daily", "time": "00:00", "run": [f"touch {marker}"]}]},
+    )
+    monkeypatch.setattr(schedule, "STATE_PATH", tmp_path / "state.json")
+    notes = []
+    monkeypatch.setattr(schedule, "_notify", notes.append)
+    monkeypatch.setattr(schedule, "PROJ_ROOT", tmp_path)
+
+    monkeypatch.setattr(schedule, "is_online", lambda: False)
+    schedule.run(dry_run=False)
+    assert not marker.exists()
+    assert "job" not in schedule.load_state()  # not recorded, so it will retry
+    assert notes == []  # no notification every 5 minutes while offline
+
+    monkeypatch.setattr(schedule, "is_online", lambda: True)
+    schedule.run(dry_run=False)  # network is back
+    assert marker.exists()
+    assert schedule.load_state()["job"] == dt.date.today().isoformat()
+
+
+def test_is_online_waits_for_network(monkeypatch):
+    answers = iter([False, False, False, False, True, True])  # 2 hosts per attempt
+    monkeypatch.setattr(schedule, "_reachable", lambda host: next(answers))
+    sleeps = []
+    monkeypatch.setattr(schedule.time, "sleep", sleeps.append)
+    assert schedule.is_online(attempts=3, delay=5.0)
+    assert sleeps == [5.0, 5.0]
+
+
+def test_is_online_gives_up(monkeypatch):
+    monkeypatch.setattr(schedule, "_reachable", lambda host: False)
+    sleeps = []
+    monkeypatch.setattr(schedule.time, "sleep", sleeps.append)
+    assert not schedule.is_online(attempts=3, delay=5.0)
+    assert sleeps == [5.0, 5.0]  # no pointless sleep after the last attempt

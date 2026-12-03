@@ -20,6 +20,12 @@ An entry is recorded as run for the day whether its commands succeed or fail,
 so a broken login is not retried every few minutes (which would mean repeated
 Duo pushes). Failures raise a macOS notification instead.
 
+The exception is having no network. A closed-lid Mac on battery sometimes wakes
+for a few seconds (a "dark wake") before Wi-Fi comes back, and a job started
+then fails at once. So before running anything, ``run`` checks that the course
+sites can be reached. If they can't, it skips without recording anything, and
+the next invocation tries again.
+
 Run items are command lines executed in the project root. A leading ``python``
 is replaced by the current interpreter, so ``python -m coursedata...`` uses the
 project's environment. The items of one entry run in order; a failing item
@@ -31,8 +37,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import shlex
+import socket
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Optional
@@ -46,6 +54,8 @@ app = typer.Typer(help="Run jobs from [[tool.coursedata.schedule]] when they are
 
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 STATE_PATH = INTERIM_DATA_DIR / "schedule-state.json"
+# Reaching any of these counts as being online.
+CONNECTIVITY_HOSTS = ("brightspace.nyu.edu", "albert.nyu.edu")
 
 
 class ScheduleConfigError(ValueError):
@@ -182,6 +192,28 @@ def _notify(message: str) -> None:
         pass
 
 
+def _reachable(host: str, timeout: float = 5.0) -> bool:
+    try:
+        with socket.create_connection((host, 443), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def is_online(attempts: int = 6, delay: float = 5.0) -> bool:
+    """True once any of CONNECTIVITY_HOSTS accepts a connection.
+
+    Tries for about half a minute, since Wi-Fi can take a few seconds to come
+    back after the Mac wakes.
+    """
+    for attempt in range(attempts):
+        if any(_reachable(host) for host in CONNECTIVITY_HOSTS):
+            return True
+        if attempt < attempts - 1:
+            time.sleep(delay)
+    return False
+
+
 def run_entry(entry: Entry, cwd: Optional[Path] = None) -> bool:
     cwd = cwd or PROJ_ROOT
     ok = True
@@ -221,6 +253,10 @@ def run(
     due = [entry for entry in entries if entry.is_due(now, state.get(entry.name))]
     if not due:
         logger.debug("No schedule entries due.")
+        return
+    if not dry_run and not is_online():
+        names = ", ".join(entry.name for entry in due)
+        logger.warning(f"Offline; not running {names}. Will retry on the next run.")
         return
     for entry in due:
         if dry_run:
