@@ -150,6 +150,12 @@ def load_evaluations(exam: Exam, snap: Snapshot, snapshot_dir: Path) -> Evaluati
             df["course"] = v["course"]
         raws.append(raw)
     raw = Raw.concat(raws)
+    # concat drops empty frames, and with them these columns when every frame is empty (e.g.
+    # applied before any rubric item is applied); keep them so the steps below still work.
+    for df in (raw.evaluations, raw.rubric, raw.applied):
+        for col in ("part", "version", "course"):
+            if col not in df.columns:
+                df[col] = pd.Series(dtype=object)
 
     renumber = {p.name: p.question_map for p in exam.parts}
 

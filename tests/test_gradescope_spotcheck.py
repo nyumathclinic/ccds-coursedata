@@ -247,6 +247,52 @@ EVAL_CSV = "\n".join(  # noqa: FLY002
 )
 
 
+def test_load_evaluations_before_any_grading(tmp_path):
+    """No rubric item applied anywhere yet (grading just started): tables keep part/version/course."""
+    from coursedata.dataset.gradescope.grading import Exam, Part, Snapshot
+
+    ungraded = EVAL_CSV.replace(",true,false,,,Ann,", ",false,false,,,,").replace(
+        ",false,true,,,Bo,", ",false,false,,,,"
+    )
+    snap_dir = tmp_path / "snap"
+    (snap_dir / "1").mkdir(parents=True)
+    with zipfile.ZipFile(snap_dir / "1" / "201_evaluations.zip", "w") as zf:
+        zf.writestr("Exam_A/", "")
+        zf.writestr("Exam_A/1_Question_1.csv", ungraded)
+    exam = Exam(
+        key="t", title="T", roster="*.csv", parts=[Part("FR", "1", ["20"])], graders={},
+        spotcheck=SpotCheckConfig(seed="t"),
+    )  # fmt: skip
+    snap = Snapshot(
+        fetched_at=NOW,
+        versions=pd.DataFrame(
+            {
+                "part": ["FR"],
+                "course": ["1"],
+                "container": ["20"],
+                "assignment_id": ["201"],
+                "label": ["A"],
+                "evaluations_zip": ["201_evaluations.zip"],
+                "version": ["A"],
+            }
+        ),
+        progress=pd.DataFrame(
+            {
+                "assignment_id": ["201"],
+                "question_id": ["771"],
+                "number": ["1"],
+                "gs_number": ["1"],
+                "part": ["FR"],
+            }
+        ),
+        scores=pd.DataFrame(),
+    )
+    loaded = spotcheck.load_evaluations(exam, snap, snap_dir)
+    assert loaded.applied.empty
+    for df in (loaded.evaluations, loaded.rubric, loaded.applied):
+        assert {"part", "version", "course", "problem"} <= set(df.columns)
+
+
 def test_end_to_end_process_and_report(tmp_path, monkeypatch):
     """Snapshot with an evaluations zip -> process -> local dashboard + checklist; public page has neither."""
     from coursedata.dataset.gradescope import grading
