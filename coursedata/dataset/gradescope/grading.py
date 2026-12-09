@@ -66,11 +66,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import html
 import json
+import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from typing import Optional
 import webbrowser
@@ -1310,6 +1313,50 @@ def parse_duration(text: str) -> int:
     return int(float(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[match[2]])
 
 
+FETCH_TIMEOUT = 300  # seconds for one watch fetch; a normal one takes 30-90 s
+
+
+def remove_incomplete_snapshots(exam: Exam) -> None:
+    """Delete snapshot directories without their marker (left by a failed or killed fetch)."""
+    if not exam.raw_dir.exists():
+        return
+    for d in exam.raw_dir.iterdir():
+        if d.is_dir() and not (d / SNAPSHOT_MARKER).exists():
+            shutil.rmtree(d)
+            logger.debug(f"Removed incomplete grading snapshot {d}")
+
+
+def get_with_timeout(
+    exam: Exam, headless: bool = True, timeout: float = FETCH_TIMEOUT, popen=subprocess.Popen
+) -> None:
+    """Run ``dataset get gradescope grading`` in a child process; kill it and its browser after ``timeout`` s.
+
+    Playwright can wedge with none of its own timeouts firing (12/8-9: the driver sat idle for
+    minutes mid-download), and a fetch hung in the watch's own process stalls the watch for good.
+    The child gets its own process group, so killing it also kills the browser it started.
+
+    Raises:
+        TimeoutError: If the fetch ran past ``timeout``.
+        RuntimeError: If the fetch failed.
+    """
+    cmd = [
+        sys.executable, "-m", "coursedata.dataset",
+        "get", "--headless" if headless else "--headed",
+        "gradescope", "grading", exam.key, "--no-homework",
+    ]  # fmt: skip
+    proc = popen(cmd, start_new_session=True)
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        remove_incomplete_snapshots(exam)
+        raise TimeoutError(f"Fetching from Gradescope took over {timeout:.0f} s; stopped it") from None
+    if code != 0:
+        remove_incomplete_snapshots(exam)
+        raise RuntimeError(f"Fetching from Gradescope failed (exit status {code})")
+
+
 def _watch_impl(
     exam_key: Optional[str] = None,
     every: int = 180,
@@ -1317,10 +1364,12 @@ def _watch_impl(
     keep: int = 20,
     open_browser: bool = True,
     publish: Optional[bool] = None,
+    fetch_timeout: float = FETCH_TIMEOUT,
 ) -> None:
     """Get, process and report (and publish) every ``every`` seconds until interrupted.
 
-    ``publish`` defaults to whether publishing is configured.
+    ``publish`` defaults to whether publishing is configured. Each fetch runs in a child process
+    and is stopped after ``fetch_timeout`` seconds (see ``get_with_timeout``).
     """
     exam = load_exam(exam_key)
     exam.processed_dir.mkdir(parents=True, exist_ok=True)
@@ -1340,7 +1389,7 @@ def _watch_impl(
             started = time.monotonic()
             status = {"last_attempt": datetime.now().astimezone().isoformat(timespec="seconds"), "last_error": None}
             try:
-                _get_impl(exam.key, headless=headless, homework=False)
+                get_with_timeout(exam, headless=headless, timeout=fetch_timeout)
             except Exception as exc:  # keep watching; the page shows the last good data
                 logger.exception(f"Fetching from Gradescope failed: {exc}")
                 status["last_error"] = f"{type(exc).__name__}: {exc}".splitlines()[0][:300]

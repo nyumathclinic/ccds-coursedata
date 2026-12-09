@@ -406,3 +406,66 @@ def test_load_exam_requires_parts(monkeypatch):
     monkeypatch.setattr(grading, "GRADING_CONFIG", {"t1": {"course": "1", "roster": "r.csv"}})
     with pytest.raises(ValueError, match="parts"):
         grading.load_exam("t1")
+
+
+def _fake_popen(script: str, seen: list):
+    """A Popen that records the command it was asked to run but runs ``python -c script``."""
+    import subprocess
+    import sys
+
+    def popen(cmd, **kwargs):
+        seen.append((cmd, kwargs))
+        return subprocess.Popen([sys.executable, "-c", script], **kwargs)
+
+    return popen
+
+
+def test_get_with_timeout_runs_the_get_command(tmp_path, monkeypatch):
+    monkeypatch.setattr(grading, "RAW_GRADING_DIR", tmp_path)
+    seen = []
+    grading.get_with_timeout(_exam(), headless=False, timeout=30, popen=_fake_popen("pass", seen))
+    ((cmd, kwargs),) = seen
+    assert cmd[1:] == [
+        "-m", "coursedata.dataset", "get", "--headed", "gradescope", "grading", "t1", "--no-homework",
+    ]  # fmt: skip
+    assert kwargs["start_new_session"] is True
+
+
+def test_get_with_timeout_kills_a_hung_fetch_and_its_children(tmp_path, monkeypatch):
+    """A wedged fetch (and the browser it started) is killed, and its partial snapshot removed."""
+    import os
+    import time
+
+    monkeypatch.setattr(grading, "RAW_GRADING_DIR", tmp_path)
+    exam = _exam()
+    (exam.raw_dir / "complete").mkdir(parents=True)
+    (exam.raw_dir / "complete" / grading.SNAPSHOT_MARKER).write_text("{}")
+    (exam.raw_dir / "partial").mkdir()
+    pid_file = tmp_path / "grandchild.pid"
+    hang = (  # a child that starts a grandchild (the browser) and hangs
+        "import subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+        "time.sleep(60)\n"
+    )
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        grading.get_with_timeout(exam, timeout=2, popen=_fake_popen(hang, []))
+    assert time.monotonic() - started < 10
+    grandchild = int(pid_file.read_text())
+    for _ in range(50):  # the kill is asynchronous; the grandchild is reaped by init
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(grandchild, 9)
+        pytest.fail("the fetch's child process survived the timeout")
+    assert sorted(d.name for d in exam.raw_dir.iterdir()) == ["complete"]
+
+
+def test_get_with_timeout_reports_a_failed_fetch(tmp_path, monkeypatch):
+    monkeypatch.setattr(grading, "RAW_GRADING_DIR", tmp_path)
+    with pytest.raises(RuntimeError, match="exit status 3"):
+        grading.get_with_timeout(_exam(), timeout=30, popen=_fake_popen("raise SystemExit(3)", []))
