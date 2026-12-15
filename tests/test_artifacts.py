@@ -574,3 +574,67 @@ def test_marked_fraction_ignores_scanner_border_and_streaks():
 )
 def test_testing_center_file_names(name, expected):
     assert bool(re.fullmatch(TESTING_CENTER_FILE, name)) is expected
+
+
+# ---------------------------------------------------------------------------
+# Bubblesheets whose markers scanned as solid squares
+# ---------------------------------------------------------------------------
+
+MARK = (900, 1200)  # (x, y) of a filled-in "bubble" on the synthetic scan, in template pixels
+
+
+def _solid_scan(template: Template, quarter_turns: int = 0) -> np.ndarray:
+    """The template bubblesheet with each marker printed solid, a mark, a slight tilt, and blur."""
+    img = template.bubblesheet_img.copy()
+    for corners in template.bubblesheet_anchor.values():
+        x0, y0 = corners.min(axis=0).astype(int)
+        x1, y1 = corners.max(axis=0).astype(int)
+        img[y0 : y1 + 1, x0 : x1 + 1] = 0
+    cv2.circle(img, MARK, 12, 0, -1)
+    h, w = img.shape
+    tilt = cv2.getRotationMatrix2D((w / 2, h / 2), 1.5, 1.0)
+    img = cv2.warpAffine(img, tilt, (w, h), borderValue=255)
+    img = cv2.GaussianBlur(img, (5, 5), 0)
+    return np.ascontiguousarray(np.rot90(img, quarter_turns))
+
+
+def test_detect_solid_markers(template):
+    scan = _solid_scan(template)
+    assert artifacts.detect_bubblesheet_markers(scan) == {}
+    found = artifacts.detect_solid_markers(scan)
+    assert found is not None and set(found) == set(artifacts.CORNERS)
+    assert found["tl"][:, 0].mean() < found["tr"][:, 0].mean()
+    assert found["tl"][:, 1].mean() < found["bl"][:, 1].mean()
+    # A clean bubblesheet's markers are patterned, not solid; a blank page has none.
+    assert artifacts.detect_solid_markers(template.bubblesheet_img) is None
+    assert artifacts.detect_solid_markers(np.full_like(scan, 255)) is None
+
+
+def test_detect_solid_markers_needs_all_four_corners(template):
+    scan = _solid_scan(template)
+    h, w = scan.shape
+    s = int(artifacts.SOLID_MARKER_CORNER * min(h, w))
+    scan[h - s :, w - s :] = 255
+    assert artifacts.detect_solid_markers(scan) is None
+
+
+@pytest.mark.parametrize("quarter_turns", [0, 2])
+def test_restore_solid_markers(template, quarter_turns):
+    restored = artifacts.restore_solid_markers(_solid_scan(template, quarter_turns), template)
+    assert restored is not None and restored.shape == template.bubblesheet_img.shape
+    assert set(artifacts.detect_bubblesheet_markers(restored)) == artifacts.BUBBLESHEET_MARKER_IDS
+    x, y = MARK
+    assert restored[y - 4 : y + 5, x - 4 : x + 5].mean() < 80  # the mark, upright and in place
+    registered, _ = register_bubblesheet(restored, template)
+    assert np.abs(registered.astype(int) - restored.astype(int)).mean() < 2  # already registered
+
+
+def test_scan_stack_flags_solid_marker_bubblesheet(template, tmp_path):
+    path = tmp_path / "scan.pdf"
+    doc = pymupdf.open()
+    for img in (_solid_scan(template), template.bubblesheet_img, np.full_like(template.bubblesheet_img, 255)):
+        page = doc.new_page(width=612, height=792)
+        page.insert_image(page.rect, stream=_png(img))
+    doc.save(path)
+    pages = artifacts.scan_stack(path)
+    assert [(p.bubblesheet, p.solid_markers) for p in pages] == [(True, True), (True, False), (False, False)]

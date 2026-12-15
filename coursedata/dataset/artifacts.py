@@ -26,7 +26,9 @@ writes the exams in them to a new batch folder, ``PROCESSED_DATA_DIR/artifacts/<
   an exam page and always goes last; its back is dropped when nearly blank.
 * ``<version>-bubblesheets-<timestamp>.pdf``: only the bubblesheet pages, in the same order. A
   blank Name or ID box is filled with an image of what the student wrote in the matching box on
-  the cover.
+  the cover. A bubblesheet whose markers scanned as solid black squares (too blurry to decode) is
+  still recognized by them; it is straightened onto the template and gets the template's markers
+  back, so Gradescope can read it.
 * ``held/<exam>.pdf``: exams that look like ones emitted in an earlier batch (same serial, or
   same personalized student). Not for upload; resolve by hand. An unbarcoded exam of a version
   already emitted for another unbarcoded exam is emitted, with a possible-rescan warning.
@@ -147,6 +149,13 @@ FORM_RETRY_DPI = 400  # second try at a first page's form barcode
 
 ARUCO_DICT = cv2.aruco.DICT_5X5_50
 BUBBLESHEET_MARKER_IDS = {0, 1, 2, 3}
+# A blurry or overdark scan (e.g. the testing center's 150 dpi JPEGs) can print the ArUco markers
+# as solid black squares, which no longer decode. Such a page is still taken for a bubblesheet if
+# each corner has a square this size (inches), this fraction dark, and the four form a rectangle.
+SOLID_MARKER_SIZE = (0.15, 0.8)
+SOLID_MARKER_FILL = 0.9
+SOLID_MARKER_CORNER = 0.2  # fraction of the page's shorter side searched from each corner
+SOLID_MARKER_PAD = 0.06  # inches of template pasted around each restored marker
 
 CODE39_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%"
 
@@ -332,6 +341,49 @@ def detect_bubblesheet_markers(img: np.ndarray) -> dict[int, np.ndarray]:
     return {i: c for i, c in found.items() if i in BUBBLESHEET_MARKER_IDS}
 
 
+CORNERS = ("tl", "tr", "br", "bl")
+
+
+def _order_corners(pts: np.ndarray) -> np.ndarray:
+    """Four points of a roughly upright quadrilateral, as top left, top right, bottom right, bottom left."""
+    pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    s, d = pts.sum(axis=1), pts[:, 1] - pts[:, 0]
+    return pts[[np.argmin(s), np.argmin(d), np.argmax(s), np.argmax(d)]]
+
+
+def detect_solid_markers(img: np.ndarray) -> dict[str, np.ndarray] | None:
+    """Corner name -> 4x2 corners (see ``_order_corners``) of the solid squares a bubblesheet's
+    markers become in a blurry scan; None unless every corner of the page has one."""
+    h, w = img.shape
+    s = int(SOLID_MARKER_CORNER * min(h, w))
+    lo, hi = (x * DPI for x in SOLID_MARKER_SIZE)
+    origins = {"tl": (0, 0), "tr": (w - s, 0), "br": (w - s, h - s), "bl": (0, h - s)}
+    found = {}
+    for name, (x0, y0) in origins.items():
+        dark = (img[y0 : y0 + s, x0 : x0 + s] < 128).astype(np.uint8)
+        contours, _ = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        squares = []
+        for c in contours:
+            rect = cv2.minAreaRect(c)
+            short, long_ = sorted(rect[1])
+            if short < lo or long_ > hi or long_ > 1.25 * short:
+                continue
+            mask = np.zeros_like(dark)  # inside the outline: an ArUco marker's white bits count
+            cv2.drawContours(mask, [c], -1, 1, cv2.FILLED)
+            if dark[mask > 0].mean() < SOLID_MARKER_FILL:
+                continue
+            squares.append((short * long_, cv2.boxPoints(rect) + [x0, y0]))
+        if not squares:
+            return None
+        found[name] = _order_corners(max(squares, key=lambda sq: sq[0])[1])
+    c = {k: v.mean(axis=0) for k, v in found.items()}
+    top, bottom = np.linalg.norm(c["tr"] - c["tl"]), np.linalg.norm(c["br"] - c["bl"])
+    left, right = np.linalg.norm(c["bl"] - c["tl"]), np.linalg.norm(c["br"] - c["tr"])
+    if abs(top - bottom) > 0.03 * max(top, bottom) or abs(left - right) > 0.03 * max(left, right):
+        return None
+    return found
+
+
 def barcode_corners(result) -> np.ndarray:
     p = result.position
     return np.array(
@@ -418,6 +470,7 @@ class ScannedPage:
     warnings: list[str] = field(default_factory=list)
     form: bool = False  # the testing center's form (see TESTING_CENTER_FORM)
     ink: float = 0.0  # marked_fraction() of the page
+    solid_markers: bool = False  # a bubblesheet whose markers scanned as solid squares
 
     @property
     def ref(self) -> str:
@@ -486,18 +539,21 @@ def scan_stack(pdf_path: Path) -> list[ScannedPage]:
             serial, warnings, code39 = read_code39(page, results)
             aztecs = [r.text for r in results if r.format == zxingcpp.BarcodeFormat.Aztec]
             ink = marked_fraction(img)
+            markers = len(detect_bubblesheet_markers(img)) >= 3
+            solid = not markers and detect_solid_markers(img) is not None
             pages.append(
                 ScannedPage(
                     source=pdf_path,
                     index=index,
                     serial=serial,
                     aztec=aztecs[0] if aztecs else None,
-                    bubblesheet=len(detect_bubblesheet_markers(img)) >= 3,
+                    bubblesheet=markers or solid,
                     image=cv2.imencode(".png", align_image(img))[1].tobytes(),
                     blank=ink < BLANK_PAGE_THRESHOLD,
                     warnings=warnings,
                     form=is_testing_center_form(code39),
                     ink=ink,
+                    solid_markers=solid,
                 )
             )
         if pages:
@@ -955,6 +1011,57 @@ def register_bubblesheet(img: np.ndarray, template: Template):
     scan_pts = np.concatenate([markers[i] for i in common])
     tpl_pts = np.concatenate([template.bubblesheet_anchor[i] for i in common])
     return register(img, scan_pts, tpl_pts, template.bubblesheet_img, homography=True)
+
+
+def restore_solid_markers(img: np.ndarray, template: Template) -> np.ndarray | None:
+    """A bubblesheet scan whose markers came out as solid squares, warped onto the template's
+    bubblesheet, with the template's markers (and a little white around them) pasted over the
+    squares, so that Gradescope can read it. The student's marks are left as scanned.
+
+    The squares don't say which way up the page is: the scan is tried upright and upside down,
+    and the orientation that better matches the template wins. None if the squares aren't found.
+    """
+    found = detect_solid_markers(img)
+    if found is None:
+        return None
+    tpl_img = template.bubblesheet_img
+    centre = np.array([tpl_img.shape[1] / 2, tpl_img.shape[0] / 2])
+    tpl = {}
+    for corners in template.bubblesheet_anchor.values():
+        dx, dy = corners.mean(axis=0) - centre
+        tpl[("t" if dy < 0 else "b") + ("l" if dx < 0 else "r")] = _order_corners(corners)
+    if set(tpl) != set(CORNERS):
+        return None
+    tpl_pts = np.concatenate([tpl[k] for k in CORNERS])
+
+    def similarity(a: np.ndarray) -> float:
+        small = [cv2.resize(x, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA).ravel() for x in (a, tpl_img)]
+        return float(np.corrcoef(*small)[0, 1])
+
+    best = None
+    for turn in (0, 2):  # quarter turns: upright, upside down
+        scan_pts = np.concatenate(
+            [np.roll(found[CORNERS[(i + turn) % 4]], -turn, axis=0) for i in range(4)]
+        )
+        warped, _ = register(img, scan_pts, tpl_pts, tpl_img, homography=True)
+        score = similarity(warped)
+        if best is None or score > best[0]:
+            best = (score, warped)
+    restored = best[1]
+    pad = int(SOLID_MARKER_PAD * DPI)
+    for corners in tpl.values():
+        x0, y0 = np.floor(corners.min(axis=0)).astype(int) - pad
+        x1, y1 = np.ceil(corners.max(axis=0)).astype(int) + pad
+        x0, y0 = max(x0, 0), max(y0, 0)
+        restored[y0:y1, x0:x1] = tpl_img[y0:y1, x0:x1]
+    return restored
+
+
+def replace_with_image(doc: pymupdf.Document, index: int, img: np.ndarray, rect: pymupdf.Rect) -> None:
+    """Replace page ``index`` of ``doc`` with a page of size ``rect`` showing ``img``."""
+    doc.delete_page(index)
+    page = doc.new_page(pno=index, width=rect.width, height=rect.height)
+    page.insert_image(page.rect, stream=cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes())
 
 
 def fill_bubblesheet(
@@ -1610,6 +1717,16 @@ def _append_exam(
             p = exam.pages[s]
             out.insert_pdf(sources[p.source], from_page=p.index, to_page=p.index)
     bubble_out = start + template.bubblesheet_index
+    scanned = exam.slots[template.bubblesheet_index]
+    if scanned is not None and exam.pages[scanned].solid_markers:
+        ref = exam.pages[scanned].ref
+        restored = restore_solid_markers(to_gray(out[bubble_out]), template)
+        if restored is None:
+            exam.warnings.append(f"{ref}: bubblesheet markers scanned solid and could not be restored")
+        else:
+            rect = template_doc[template.bubblesheet_index].rect
+            replace_with_image(out, bubble_out, restored, rect)
+            exam.warnings.append(f"{ref}: bubblesheet markers scanned solid; page straightened and markers restored")
     cover_page = (
         out[start + template.cover_index] if exam.slots[template.cover_index] is not None else None
     )
