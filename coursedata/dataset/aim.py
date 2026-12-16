@@ -379,3 +379,8 @@ def _reminders(headless: bool, dry_run: bool) -> None:
     except (FileNotFoundError, RuntimeError, ValueError) as e:
         logger.error(str(e))
         raise typer.Exit(code=1) from e
+    except Exception as e:  # googleapiclient HttpError and friends: drafts made so far are recorded
+        if type(e).__module__.startswith(("googleapiclient", "google.")):
+            logger.error(f"Gmail: {getattr(e, 'reason', e)}")
+            raise typer.Exit(code=1) from e
+        raise
