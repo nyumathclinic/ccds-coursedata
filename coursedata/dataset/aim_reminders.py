@@ -4,14 +4,16 @@ For each class exam on AIM's Exam Dates page whose type is in ``types`` (default
 Final; never quizzes) and whose date is at most ``max(lead_days)`` away, this finds the students
 whose accommodation request for that CRN is active (not Cancelled) and includes Alternative
 Testing, who are Enrolled in the newest roster snapshot, and who have no Upcoming Exams session
-of that type within ``match_days`` of the exam date. Each one gets a personalized Gmail draft
+of that type from ``match_before`` days before to ``match_after`` days after the exam date
+(make-ups are usually after). Each one gets a personalized Gmail draft
 (you review and send) once per ``lead_days`` threshold reached; a run that misses a threshold
 drafts only the current one. Configure in pyproject.toml::
 
     [tool.coursedata.aim.reminders]
     types      = ["Exam", "Midterm", "Final"]
     lead_days  = [14, 7]
-    match_days = 3
+    match_before = 2
+    match_after  = 7
     # template = "references/aim-reminder.txt"   # default: DEFAULT_TEMPLATE below
     # cc       = "someone@nyu.edu"
 
@@ -40,7 +42,8 @@ from .aim_cancellations import CLOSED_STATUS, course_ids, write_table
 LEDGER_NAME = "aim-reminders.json"
 DEFAULT_TYPES = ["Exam", "Midterm", "Final"]
 DEFAULT_LEAD_DAYS = [14, 7]
-DEFAULT_MATCH_DAYS = 3
+DEFAULT_MATCH_BEFORE = 2
+DEFAULT_MATCH_AFTER = 7
 AIM_URL = "https://bachelor.accessiblelearning.com/NYU/"
 DEFAULT_TEMPLATE = """\
 Subject: Reminder: schedule your testing center appointment for the {course} {exam_type} ({exam_date:%a %b %-d})
@@ -73,7 +76,8 @@ COLUMNS = [
 class ReminderConfig:
     types: list[str]
     lead_days: list[int]
-    match_days: int
+    match_before: int
+    match_after: int
     template: str
     cc: str | None = None
 
@@ -91,7 +95,8 @@ class ReminderConfig:
         return cls(
             types=list(cfg.get("types", DEFAULT_TYPES)),
             lead_days=lead,
-            match_days=int(cfg.get("match_days", DEFAULT_MATCH_DAYS)),
+            match_before=int(cfg.get("match_before", DEFAULT_MATCH_BEFORE)),
+            match_after=int(cfg.get("match_after", DEFAULT_MATCH_AFTER)),
             template=template,
             cc=cfg.get("cc"),
         )
@@ -152,13 +157,14 @@ def render(template: str, reminder: Reminder) -> tuple[str, str]:
     return first.split(":", 1)[1].strip().format(**f), rest.lstrip("\n").format(**f)
 
 
-def is_booked(student, exam, upcoming: list, match_days: int) -> bool:
+def is_booked(student, exam, upcoming: list, before: int, after: int) -> bool:
+    """A session of the exam's type from ``before`` days before to ``after`` days after it."""
     for u in upcoming:
         if u.netid != student.netid or (u.subject, u.course) != (exam.subject, exam.course):
             continue
         if u.type.casefold() != exam.type.casefold() or CLOSED_STATUS.search(u.status or ""):
             continue
-        if u.exam_date is None or abs((u.exam_date - exam.exam_date).days) <= match_days:
+        if u.exam_date is None or -before <= (u.exam_date - exam.exam_date).days <= after:
             return True
     return False
 
@@ -191,7 +197,7 @@ def due_reminders(
             st = statuses.get(s.netid)
             if st is None or st.status != ENROLLED:
                 continue
-            if is_booked(s, exam, snapshot.upcoming, cfg.match_days):
+            if is_booked(s, exam, snapshot.upcoming, cfg.match_before, cfg.match_after):
                 continue
             n_unbooked += 1
             r = Reminder(exam, s, days_left, threshold)
