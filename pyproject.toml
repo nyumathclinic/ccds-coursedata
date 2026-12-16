@@ -23,6 +23,7 @@ dependencies = [
     "mkdocs",
     "notebook",
     "numpy",
+    "openpyxl",
     "pandas",
     "pip",
     "pytest",

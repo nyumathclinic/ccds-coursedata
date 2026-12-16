@@ -97,7 +97,7 @@ def test_run_records_failure_and_continues(tmp_path, monkeypatch):
     state_path = tmp_path / "state.json"
     monkeypatch.setattr(schedule, "STATE_PATH", state_path)
     notes = []
-    monkeypatch.setattr(schedule, "_notify", notes.append)
+    monkeypatch.setattr(schedule, "notify", notes.append)
     monkeypatch.setattr(schedule, "PROJ_ROOT", tmp_path)
     monkeypatch.setattr(schedule, "is_online", lambda: True)
 
@@ -121,7 +121,7 @@ def test_offline_skips_without_recording(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(schedule, "STATE_PATH", tmp_path / "state.json")
     notes = []
-    monkeypatch.setattr(schedule, "_notify", notes.append)
+    monkeypatch.setattr(schedule, "notify", notes.append)
     monkeypatch.setattr(schedule, "PROJ_ROOT", tmp_path)
 
     monkeypatch.setattr(schedule, "is_online", lambda: False)

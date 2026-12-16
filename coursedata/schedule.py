@@ -184,8 +184,9 @@ def _argv(command: str) -> list[str]:
     return argv
 
 
-def _notify(message: str) -> None:
-    script = f'display notification {json.dumps(message)} with title "Course data schedule"'
+def notify(message: str, title: str = "Course data schedule") -> None:
+    """Show a macOS notification (best effort)."""
+    script = f"display notification {json.dumps(message)} with title {json.dumps(title)}"
     try:
         subprocess.run(["osascript", "-e", script], check=False, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
@@ -236,7 +237,7 @@ def _entries_or_exit() -> list[Entry]:
         return parse_entries(_config.get("schedule"))
     except ScheduleConfigError as e:
         logger.error(f"Invalid [[tool.coursedata.schedule]] config: {e}")
-        _notify(f"{PROJ_ROOT.name}: invalid schedule config")
+        notify(f"{PROJ_ROOT.name}: invalid schedule config")
         raise typer.Exit(code=1)
 
 
@@ -269,7 +270,7 @@ def run(
         if run_entry(entry):
             logger.success(f"[{entry.name}] finished")
         else:
-            _notify(f"{PROJ_ROOT.name}: {entry.name} failed")
+            notify(f"{PROJ_ROOT.name}: {entry.name} failed")
 
 
 @app.command("list")

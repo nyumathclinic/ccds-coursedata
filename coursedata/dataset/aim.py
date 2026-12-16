@@ -40,7 +40,13 @@ try:
 except ImportError:
     AIM_AVAILABLE = False
 
-from coursedata.config import AIM_CONFIG, ALBERT_CONFIG, RAW_DATA_DIR
+from coursedata.config import (
+    AIM_CONFIG,
+    ALBERT_CONFIG,
+    INTERIM_DATA_DIR,
+    PROCESSED_DATA_DIR,
+    RAW_DATA_DIR,
+)
 
 from ._utils import get_sso_credentials
 
@@ -249,6 +255,14 @@ def aim_cmd(
     exam_date: Annotated[Optional[str], typer.Option("--date", help="Exam date YYYY-MM-DD; overrides config")] = None,
     until: Annotated[Optional[str], typer.Option(help="Last exam date YYYY-MM-DD; overrides config")] = None,
     grace_days: Annotated[Optional[int], typer.Option(help="Instead of --until: DATE plus this many days")] = None,
+    cancellations: Annotated[
+        bool,
+        typer.Option(
+            "--cancellations",
+            help="Instead: list upcoming Moses Center sessions of students who dropped or withdrew "
+            "(PROCESSED_DATA_DIR/aim/moses_cancellations_<date>.xlsx; notifies when there are new ones)",
+        ),
+    ] = False,
 ) -> None:
     """Download testing-center exam scans from AIM into RAW_DATA_DIR/artifacts/<exam>/.
 
@@ -259,6 +273,9 @@ def aim_cmd(
         logger.error("edubag.aim is not available; upgrade python-edubag.")
         raise typer.Exit(code=1)
     headless = (ctx.obj or {}).get("headless", True)
+    if cancellations:
+        _cancellations(headless)
+        return
     overrides = {
         k: v
         for k, v in {"crn": crn, "type": exam_type, "date": exam_date, "until": until, "grace_days": grace_days}.items()
@@ -288,3 +305,28 @@ def aim_cmd(
             failed = True
     if failed:
         raise typer.Exit(code=1)
+
+
+def _cancellations(headless: bool) -> None:
+    from coursedata.schedule import notify
+
+    from . import aim_cancellations
+
+    username, password = get_sso_credentials()
+    try:
+        rows = AimClient().list_upcoming(headless=headless, username=username, password=password)
+    except AimError as e:
+        logger.error(f"AIM upcoming exams: {e}")
+        raise typer.Exit(code=1) from e
+    try:
+        aim_cancellations.run(
+            rows,
+            enrollment_dir=PROCESSED_DATA_DIR / "enrollment",
+            output_dir=PROCESSED_DATA_DIR / "aim",
+            ledger=INTERIM_DATA_DIR / aim_cancellations.LEDGER_NAME,
+            today=date.today(),
+            notify=lambda m: notify(m, title="Moses Center cancellations"),
+        )
+    except FileNotFoundError as e:
+        logger.error(str(e))
+        raise typer.Exit(code=1) from e

@@ -1,6 +1,7 @@
 """Enrollment roster and report generation."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 import re
@@ -42,6 +43,56 @@ def find_roster_files(rosters_dir: Path) -> dict[str, list[tuple[str, Path]]]:
         sections[section_name].sort(key=lambda x: x[0])
 
     return dict(sections)
+
+
+def is_withdrawn(row) -> bool:
+    """A withdrawn student keeps Status "Enrolled"; only Status Notes says "Withdrawn"."""
+    return str(row.get("Status Notes", "")).strip() == "Withdrawn"
+
+
+@dataclass
+class StudentStatus:
+    """A student's standing in the course across all sections, from one day's rosters."""
+
+    netid: str
+    status: str  # ENROLLED, WITHDRAWN or DROPPED
+    since: str = ""  # latest Dropped Date, when there is one
+
+
+ENROLLED, WITHDRAWN, DROPPED = "Enrolled", "Withdrawn", "Dropped"
+
+
+def latest_roster_dir(rosters_dir: Path) -> Path | None:
+    """The newest dated snapshot folder under ``rosters_dir``."""
+    dated = [d for d in rosters_dir.iterdir() if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name)]
+    return max(dated, key=lambda d: d.name) if dated else None
+
+
+def student_statuses(roster_csvs: list[Path]) -> dict[str, StudentStatus]:
+    """Each student's standing, keyed by NetID (the user part of their email).
+
+    Enrolled in any section wins, so moving between sections is not leaving. Otherwise a
+    withdrawal (in any section) is reported over a drop.
+    """
+    rank = {ENROLLED: 0, WITHDRAWN: 1, DROPPED: 2}
+    out: dict[str, StudentStatus] = {}
+    for csv in roster_csvs:
+        df = pd.read_csv(csv, dtype=str).fillna("")
+        for _, row in df.iterrows():
+            netid = row["Email Address"].strip().lower().partition("@")[0]
+            if not netid:
+                continue
+            if row["Status"] == "Enrolled":
+                status = WITHDRAWN if is_withdrawn(row) else ENROLLED
+            else:
+                status = DROPPED
+            since = row.get("Dropped Date", "").strip()
+            prev = out.get(netid)
+            if prev is None or rank[status] < rank[prev.status]:
+                out[netid] = StudentStatus(netid, status, since)
+            elif rank[status] == rank[prev.status] and since > prev.since:
+                prev.since = since
+    return out
 
 
 def format_date_friendly(date_str: str) -> str:
@@ -199,7 +250,6 @@ def generate_enrollment_report(
                 last_name = row["Last Name"]
                 email = row["Email Address"]
                 status = row["Status"]
-                status_notes = str(row.get("Status Notes", "")).strip()
 
                 student_info = (first_name, last_name, email)
                 current_students[campus_id] = student_info
@@ -209,7 +259,7 @@ def generate_enrollment_report(
                     new_students.append(student_info)
 
                 # Check for withdrawn students (only report first time)
-                if status_notes == "Withdrawn" and campus_id not in withdrawn_students_set:
+                if is_withdrawn(row) and campus_id not in withdrawn_students_set:
                     withdrawn_students.append(student_info)
                     withdrawn_students_set.add(campus_id)
 
