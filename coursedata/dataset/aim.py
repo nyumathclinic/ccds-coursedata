@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
+import sys
 from typing import Annotated, Optional
 
 from loguru import logger
@@ -263,6 +264,17 @@ def aim_cmd(
             "(PROCESSED_DATA_DIR/aim/moses_cancellations_<date>.xlsx; notifies when there are new ones)",
         ),
     ] = False,
+    reminders: Annotated[
+        bool,
+        typer.Option(
+            "--reminders",
+            help="Instead: Gmail drafts for accommodated, enrolled students with no AIM session booked "
+            "for an upcoming Exam/Midterm/Final (see [tool.coursedata.aim.reminders])",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="With --reminders: write the xlsx only; no drafts, no ledger")
+    ] = False,
 ) -> None:
     """Download testing-center exam scans from AIM into RAW_DATA_DIR/artifacts/<exam>/.
 
@@ -275,6 +287,9 @@ def aim_cmd(
     headless = (ctx.obj or {}).get("headless", True)
     if cancellations:
         _cancellations(headless)
+        return
+    if reminders:
+        _reminders(headless, dry_run)
         return
     overrides = {
         k: v
@@ -328,5 +343,39 @@ def _cancellations(headless: bool) -> None:
             notify=lambda m: notify(m, title="Moses Center cancellations"),
         )
     except FileNotFoundError as e:
+        logger.error(str(e))
+        raise typer.Exit(code=1) from e
+
+
+def _reminders(headless: bool, dry_run: bool) -> None:
+    from coursedata.config import PROJ_ROOT
+    from coursedata.gmail_drafts import GmailDrafter
+    from coursedata.schedule import notify
+
+    from . import aim_reminders
+
+    try:
+        cfg = aim_reminders.ReminderConfig.from_config(AIM_CONFIG.get("reminders", {}), PROJ_ROOT)
+    except (OSError, ValueError) as e:
+        logger.error(f"[tool.coursedata.aim.reminders]: {e}")
+        raise typer.Exit(code=2) from e
+    username, password = get_sso_credentials()
+    try:
+        snapshot = AimClient().snapshot(headless=headless, username=username, password=password)
+    except AimError as e:
+        logger.error(f"AIM: {e}")
+        raise typer.Exit(code=1) from e
+    try:
+        aim_reminders.run(
+            snapshot,
+            enrollment_dir=PROCESSED_DATA_DIR / "enrollment",
+            output_dir=PROCESSED_DATA_DIR / "aim",
+            ledger=INTERIM_DATA_DIR / aim_reminders.LEDGER_NAME,
+            today=date.today(),
+            cfg=cfg,
+            drafter=None if dry_run else GmailDrafter(interactive=sys.stdin.isatty()),
+            notify=lambda m: notify(m, title="AIM booking reminders"),
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as e:
         logger.error(str(e))
         raise typer.Exit(code=1) from e

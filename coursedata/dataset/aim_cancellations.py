@@ -98,29 +98,37 @@ def find_cancellations(
     return out
 
 
-def write_xlsx(cancellations: list[Cancellation], path: Path) -> Path:
+def write_table(columns: list[str], rows: list[list], path: Path, title: str) -> Path:
+    """A one-sheet xlsx: bold frozen header, dates as yyyy-mm-dd, widths fitted to content."""
     from openpyxl import Workbook
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
 
     wb = Workbook()
     ws = wb.active
-    ws.title = "Cancel these sessions"
-    ws.append(COLUMNS)
+    ws.title = title[:31]
+    ws.append(columns)
     for cell in ws[1]:
         cell.font = Font(bold=True)
-    for c in cancellations:
-        ws.append(c.values())
-    date_col = COLUMNS.index("Exam Date") + 1
-    for (cell,) in ws.iter_rows(min_row=2, min_col=date_col, max_col=date_col):
-        cell.number_format = "yyyy-mm-dd"
+    for values in rows:
+        ws.append(values)
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            if isinstance(cell.value, date):
+                cell.number_format = "yyyy-mm-dd"
     ws.freeze_panes = "A2"
-    for i, name in enumerate(COLUMNS, start=1):
-        width = max([len(name)] + [len(str(c.values()[i - 1] or "")) for c in cancellations])
+    for i, name in enumerate(columns, start=1):
+        width = max(
+            [len(name)] + [len(str(r[i - 1] if r[i - 1] is not None else "")) for r in rows]
+        )
         ws.column_dimensions[get_column_letter(i)].width = min(width + 2, 50)
     path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
     return path
+
+
+def write_xlsx(cancellations: list[Cancellation], path: Path) -> Path:
+    return write_table(COLUMNS, [c.values() for c in cancellations], path, "Cancel these sessions")
 
 
 def load_reported(ledger: Path) -> dict[str, str]:
