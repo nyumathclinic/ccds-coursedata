@@ -80,6 +80,14 @@ BUBBLESHEET_LABELS = ARTIFACTS_CONFIG.get("bubblesheet_labels", {"name": "Name",
 # Optional regex an exam serial (Code39 without its check character) must fully match, to keep
 # other Code39 barcodes (e.g. on testing-center forms) from being taken for exam serials.
 SERIAL_PATTERN = ARTIFACTS_CONFIG.get("serial_pattern")
+# Optional table of serial regex -> version label (e.g. '12681043312172\d\d' = "final-17B"), used
+# for an exam whose cover Aztec code didn't read (a scan can clip it), before guessing the
+# version from page content. A readable cover always wins.
+SERIAL_VERSIONS: dict[str, str] = ARTIFACTS_CONFIG.get("serial_versions", {})
+# Optional table of scan file name -> cover Aztec text (e.g. "(121724E) E6368....pdf" =
+# "final-hrb9324.qns"), for an unbarcoded (testing-center) scan whose cover code didn't read.
+# It stands in for the cover code, so personalized exams still get their student and base version.
+FILE_COVERS: dict[str, str] = ARTIFACTS_CONFIG.get("file_covers", {})
 
 # Personalized exams (Aztec "<exam>-<netid>.qns") are grouped under the student's base version
 # from this CSV (columns exam, netid, name, version; exam and version are space-separated
@@ -194,6 +202,13 @@ def is_exam_serial(text: str) -> str | None:
 def version_label(aztec_text: str) -> str:
     """Version label for output filenames: the Aztec text without its extension."""
     return Path(aztec_text).stem
+
+
+def serial_version(serial: str, table: dict[str, str] | None = None) -> str | None:
+    """The version label ``table`` (default SERIAL_VERSIONS) gives ``serial``, if one pattern fully matches."""
+    table = SERIAL_VERSIONS if table is None else table
+    found = {v for pattern, v in table.items() if re.fullmatch(pattern, serial)}
+    return found.pop() if len(found) == 1 else None
 
 
 def serial_sort_key(serial: str) -> tuple:
@@ -1200,6 +1215,7 @@ class Exam:
     held: str | None = None  # why the exam is held back from upload
     warnings: list[str] = field(default_factory=list)
     version_hint: str | None = None  # unbarcoded: the one Aztec read on this file's covers
+    cover_override: str | None = None  # unbarcoded: FILE_COVERS' Aztec text, if none read
 
     @property
     def barcoded(self) -> bool:
@@ -1216,7 +1232,8 @@ class Exam:
 
     @property
     def cover_versions(self) -> list[str]:
-        return sorted({p.aztec for p in self.pages if p.aztec})
+        read = sorted({p.aztec for p in self.pages if p.aztec})
+        return read or ([self.cover_override] if self.cover_override else [])
 
     @property
     def form(self) -> str:
@@ -1234,8 +1251,17 @@ class Exam:
         covers = set(self.cover_versions)
         if len(covers) > 1:
             self.warnings.append(f"several cover versions: {sorted(covers)}")
+        by_serial = serial_version(self.label) if self.barcoded else None
+        serial_template = next((t for t in templates.values() if t.version == by_serial), None)
         if covers & templates.keys():
             self.template = templates[min(covers & templates.keys())]
+            if serial_template is not None and serial_template is not self.template:
+                self.warnings.append(
+                    f"cover says {self.template.version} but serial says {by_serial}"
+                )
+        elif serial_template is not None:
+            self.template = serial_template
+            self.warnings.append(f"no cover; version {by_serial} taken from the serial")
         elif self.version_hint in templates:
             self.template = templates[self.version_hint]
             self.warnings.append(
@@ -1399,6 +1425,15 @@ def base_version(
                 return netid, f"{exam}-{label}"
         return netid, None
     return None
+
+
+def apply_file_cover(exam: Exam, table: dict[str, str] | None = None) -> None:
+    """Give an unbarcoded exam with no readable cover code the one ``table`` (default FILE_COVERS) names."""
+    table = FILE_COVERS if table is None else table
+    if exam.barcoded or exam.cover_versions or exam.label not in table:
+        return
+    exam.cover_override = table[exam.label]
+    exam.warnings.append(f"cover code unreadable; {exam.cover_override} taken from file_covers")
 
 
 def personalize(exam: Exam, rows: list[dict[str, str]], existing: set[str]) -> None:
@@ -1794,6 +1829,7 @@ def process_exam_dir(raw_dir: Path, out_root: Path, dry_run: bool = False) -> Pa
     template_stems = {version_label(p.stem): p.stem for p in (raw_dir / "templates").glob("*.pdf")}
     existing = set(template_stems)
     for exam in exams:
+        apply_file_cover(exam)
         personalize(exam, rows, existing)
     resolve_export_versions(active, rows, existing)
     active = [sub for sub in active if not sub.skipped]

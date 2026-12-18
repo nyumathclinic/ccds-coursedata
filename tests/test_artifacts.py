@@ -6,6 +6,7 @@ import pytest
 
 from coursedata.dataset.artifacts import (
     Exam,
+    apply_file_cover,
     TESTING_CENTER_FILE,
     ScannedPage,
     assign_pages,
@@ -24,6 +25,7 @@ from coursedata.dataset.artifacts import (
     read_ledger,
     rescan_warning,
     serial_sort_key,
+    serial_version,
     split_code39,
     version_label,
     write_ledger,
@@ -638,3 +640,26 @@ def test_scan_stack_flags_solid_marker_bubblesheet(template, tmp_path):
     doc.save(path)
     pages = artifacts.scan_stack(path)
     assert [(p.bubblesheet, p.solid_markers) for p in pages] == [(True, True), (True, False), (False, False)]
+
+
+def test_serial_version():
+    table = {r"12681043312172\d\d": "final-17B", r"12681043312173\d\d": "final-17C"}
+    assert serial_version("1268104331217216", table) == "final-17B"
+    assert serial_version("1268104331217306", table) == "final-17C"
+    assert serial_version("1268104331217401", table) is None
+    assert serial_version("12681043312172160", table) is None  # full match only
+    # Overlapping patterns that disagree give no answer rather than a guess.
+    assert serial_version("1268104331217216", {**table, r"1268\d+": "final-17D"}) is None
+
+
+def test_apply_file_cover():
+    table = {"(1) E1.pdf": "final-x.qns"}
+    exam = Exam(key="file:abc", label="(1) E1.pdf", pages=[])
+    apply_file_cover(exam, table)
+    assert exam.cover_versions == ["final-x.qns"] and exam.warnings
+    other = Exam(key="file:def", label="(2) E2.pdf", pages=[])
+    apply_file_cover(other, table)
+    assert other.cover_versions == [] and not other.warnings
+    barcoded = Exam(key="serial:1", label="(1) E1.pdf", pages=[])
+    apply_file_cover(barcoded, table)
+    assert barcoded.cover_override is None
