@@ -334,6 +334,23 @@ def process_gradescope_grading_cmd(
     _grading._process_impl(exam, snapshot_dir=snapshot)
 
 
+@process_app.command("gradescope-brightspace")
+def process_gradescope_brightspace_cmd(
+    exam: Annotated[
+        Optional[str],
+        typer.Argument(help="Exam key in [tool.coursedata.gradescope.grading] (optional if only one)"),
+    ] = None,
+    fetch: Annotated[
+        bool,
+        typer.Option("--fetch/--no-fetch", help="Take a fresh Gradescope snapshot first (default) or use the newest"),
+    ] = True,
+) -> None:
+    """Write Brightspace grade-import CSVs of an exam's scores, one per Brightspace site."""
+    from .gradescope import brightspace_export
+
+    brightspace_export.run(exam, fetch=fetch)
+
+
 # ---------------------------------------------------------------------------
 # report group
 # ---------------------------------------------------------------------------

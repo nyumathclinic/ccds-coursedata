@@ -48,6 +48,8 @@ Steps (all keyed by exam, which may be omitted when only one exam is configured)
 * ``dataset watch gradescope-grading [EXAM]``: get, process and report in a loop, and publish
   if configured.
 * ``dataset publish gradescope-grading [EXAM]``: upload the public page (see below).
+* ``dataset process gradescope-brightspace [EXAM]``: Brightspace grade-import CSVs of the
+  scores, one per Brightspace site (see ``brightspace_export``).
 
 Everything stays under ``data/`` (git-ignored): the dashboard lists students by name. The report
 also writes ``public/index.html``, a version with no student identifiers (only counts of missing
