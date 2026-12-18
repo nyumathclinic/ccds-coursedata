@@ -17,6 +17,8 @@ free response), each made of one or more Gradescope assignment containers (versi
     name = "FR"
     containers = ["419372"]
     # course = "..."                                     # optional per-part override
+    # assignments = ["9232487"]                          # standalone assignments that are also
+    #                                                    # versions of this part (e.g. an early sitting)
     # question_map = { "8876144" = { "3" = "4", "4" = "3" } }   # renumber one version's questions
 
     [tool.coursedata.gradescope.grading.ch5-6.graders]   # problem (or whole part) -> who to ping
@@ -117,6 +119,7 @@ class Part:
     course: str
     containers: list[str]
     question_map: dict[str, dict[str, str]] = field(default_factory=dict)
+    assignments: list[str] = field(default_factory=list)  # standalone versions, outside any container
 
 
 @dataclass(frozen=True)
@@ -183,12 +186,17 @@ def load_exam(key: Optional[str] = None) -> Exam:
     for i, part_cfg in enumerate(require(cfg, "parts", where)):
         part_where = f"{where} parts[{i}]"
         course = part_cfg.get("course") or require(cfg, "course", where)
-        containers = [str(c) for c in require(part_cfg, "containers", part_where)]
+        containers = [str(c) for c in part_cfg.get("containers") or []]
+        assignments = [str(a) for a in part_cfg.get("assignments") or []]
+        if not containers and not assignments:
+            raise ValueError(f"Missing 'containers' (or 'assignments') in {part_where}")
         question_map = {
             str(aid): {str(k): str(v) for k, v in mapping.items()}
             for aid, mapping in (part_cfg.get("question_map") or {}).items()
         }
-        parts.append(Part(str(require(part_cfg, "name", part_where)), str(course), containers, question_map))
+        parts.append(
+            Part(str(require(part_cfg, "name", part_where)), str(course), containers, question_map, assignments)
+        )
     names = [p.name for p in parts]
     if len(set(names)) != len(names):
         raise ValueError(f"Part names must be distinct in {where}: {names}")
@@ -246,11 +254,13 @@ def _get_impl(
     snapshot_dir = exam.raw_dir / started.strftime("%Y-%m-%dT%H%M%S")
 
     containers_by_course: dict[str, list[str]] = {}
-    evaluations: list[str] = []  # containers whose rubric evaluations are fetched for spot checks
+    assignments_by_course: dict[str, list[str]] = {}
+    evaluations: list[str] = []  # containers/assignments whose rubric evaluations are fetched for spot checks
     for part in exam.parts:
         containers_by_course.setdefault(part.course, []).extend(part.containers)
+        assignments_by_course.setdefault(part.course, []).extend(part.assignments)
         if exam.spotcheck is not None and exam.spotcheck.checks_part(part.name):
-            evaluations.extend(part.containers)
+            evaluations.extend(part.containers + part.assignments)
 
     username, password = _get_gradescope_credentials()
     client = GradescopeClient()
@@ -264,6 +274,7 @@ def _get_impl(
             username=username,
             password=password,
             evaluations=evaluations,
+            assignments=assignments_by_course[course],
         )
     if homework:
         for course, assignment in sorted({(p.course, p.assignment) for ps in exam.homework.values() for p in ps}):
@@ -348,13 +359,20 @@ def load_snapshot(exam: Exam, snapshot_dir: Path) -> Snapshot:
             fetched.append(datetime.fromisoformat(dashboards[part.course]["fetched_at"]))
         data = dashboards[part.course]
         containers = {str(c["id"]): c for c in data["containers"]}
+        standalone = {str(a["id"]): a for a in data.get("assignments") or []}
+        sources = []  # (container ID or None, container title, version entries)
         for cid in part.containers:
             if cid not in containers:
                 raise ValueError(f"Container {cid} of part {part.name} is not in snapshot {snapshot_dir}")
-            container = containers[cid]
-            for v in container["versions"]:
+            sources.append((cid, containers[cid]["title"], containers[cid]["versions"]))
+        for aid in part.assignments:
+            if aid not in standalone:
+                raise ValueError(f"Assignment {aid} of part {part.name} is not in snapshot {snapshot_dir}")
+            sources.append((None, "", [standalone[aid]]))
+        for cid, container_title, entries in sources:
+            for v in entries:
                 aid = str(v["id"])
-                label = v.get("title") or f"{container['title']} {v.get('version_name') or aid}"
+                label = v.get("title") or f"{container_title} {v.get('version_name') or aid}".strip()
                 version_rows.append(
                     {
                         "part": part.name,
@@ -929,6 +947,8 @@ def _missing_lists(exam: Exam, students: pd.DataFrame, unmatched: pd.DataFrame) 
     missing_sections = []
     for category in sorted(c for c in on_roster["Completeness"].unique() if c != "complete"):
         rows = on_roster[on_roster["Completeness"] == category]
+        sort_by = [c for c in ("Section", "Last Name", "First Name") if c in rows.columns]
+        rows = rows.sort_values(sort_by, key=lambda s: s.str.casefold(), na_position="last")
         missing_sections.append(
             f"<h3>{_e(_category_label(category))} <span class='count'>{len(rows)}</span></h3>"
             + _table(rows, who + part_cols, "")

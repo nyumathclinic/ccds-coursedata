@@ -469,3 +469,74 @@ def test_get_with_timeout_reports_a_failed_fetch(tmp_path, monkeypatch):
     monkeypatch.setattr(grading, "RAW_GRADING_DIR", tmp_path)
     with pytest.raises(RuntimeError, match="exit status 3"):
         grading.get_with_timeout(_exam(), timeout=30, popen=_fake_popen("raise SystemExit(3)", []))
+
+
+def test_load_exam_part_with_standalone_assignments(monkeypatch):
+    monkeypatch.setattr(
+        grading,
+        "GRADING_CONFIG",
+        {
+            "t1": {
+                "course": "1",
+                "roster": "r.csv",
+                "parts": [
+                    {"name": "MC", "containers": ["10"], "assignments": [900]},
+                    {"name": "FR", "assignments": ["901"]},
+                ],
+            }
+        },
+    )
+    exam = grading.load_exam()
+    assert (exam.parts[0].containers, exam.parts[0].assignments) == (["10"], ["900"])
+    assert (exam.parts[1].containers, exam.parts[1].assignments) == ([], ["901"])
+
+
+def test_load_exam_part_needs_containers_or_assignments(monkeypatch):
+    monkeypatch.setattr(
+        grading, "GRADING_CONFIG", {"t1": {"course": "1", "roster": "r.csv", "parts": [{"name": "MC"}]}}
+    )
+    with pytest.raises(ValueError, match="containers"):
+        grading.load_exam()
+
+
+def _dashboard(aid: str, graded: int, total: int) -> dict:
+    return {
+        "id": int(aid),
+        "questions": {
+            "1": {"id": 1, "index": 1, "parent_id": None, "title": "Question 1", "weight": "2.0",
+                  "total_graded_count": graded, "total_count": total, "graders": []},
+        },
+    }
+
+
+def test_load_snapshot_includes_standalone_assignments(tmp_path):
+    import json
+
+    course_dir = tmp_path / "1"
+    course_dir.mkdir()
+    version = {"title": None, "version_name": None, "scores_csv": None, "evaluations_zip": None}
+    (course_dir / "dashboards.json").write_text(
+        json.dumps(
+            {
+                "course": "1",
+                "fetched_at": NOW.isoformat(),
+                "containers": [
+                    {"id": "10", "title": "MC", "versions": [
+                        {**version, "id": "101", "title": "MC Version A", "dashboard": _dashboard("101", 3, 5)},
+                    ]},
+                ],
+                "assignments": [
+                    {**version, "id": "900", "title": "MC Early Version", "dashboard": _dashboard("900", 2, 2)},
+                ],
+            }
+        )
+    )
+    exam = Exam(key="t1", title="T", roster="r.csv", parts=[Part("MC", "1", ["10"], assignments=["900"])], graders={})
+    snap = grading.load_snapshot(exam, tmp_path)
+    assert snap.versions["assignment_id"].tolist() == ["101", "900"]
+    assert snap.versions["container"].tolist()[0] == "10" and pd.isna(snap.versions["container"].tolist()[1])
+    assert snap.progress.groupby("number")[["graded", "total"]].sum().loc["1"].tolist() == [5, 7]
+
+    missing = Exam(key="t1", title="T", roster="r.csv", parts=[Part("MC", "1", ["10"], assignments=["999"])], graders={})
+    with pytest.raises(ValueError, match="999"):
+        grading.load_snapshot(missing, tmp_path)
