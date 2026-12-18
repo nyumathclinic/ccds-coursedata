@@ -88,6 +88,10 @@ SERIAL_VERSIONS: dict[str, str] = ARTIFACTS_CONFIG.get("serial_versions", {})
 # "final-hrb9324.qns"), for an unbarcoded (testing-center) scan whose cover code didn't read.
 # It stands in for the cover code, so personalized exams still get their student and base version.
 FILE_COVERS: dict[str, str] = ARTIFACTS_CONFIG.get("file_covers", {})
+# Optional table of "<scan file name>:<page>" (1-based, as in report.csv) -> exam serial, for a
+# page whose serial didn't read (or misread) at an exam boundary, where neighboring pages can't
+# settle it. It replaces whatever was read, before serials are inferred from neighbors.
+PAGE_SERIALS: dict[str, str] = ARTIFACTS_CONFIG.get("page_serials", {})
 
 # Personalized exams (Aztec "<exam>-<netid>.qns") are grouped under the student's base version
 # from this CSV (columns exam, netid, name, version; exam and version are space-separated
@@ -544,6 +548,19 @@ def mark_form_backs(pages: list[ScannedPage]) -> None:
             back.warnings.append("back of the testing-center form; dropped")
 
 
+def apply_page_serials(pages: list[ScannedPage], table: dict[str, str] | None = None) -> None:
+    """Give each page that ``table`` (default PAGE_SERIALS) names by its ref the serial it lists."""
+    table = PAGE_SERIALS if table is None else table
+    for page in pages:
+        serial = table.get(page.ref)
+        if serial is None or serial == page.serial:
+            continue
+        read = f" (read {page.serial})" if page.serial else ""
+        page.warnings = [w for w in page.warnings if "serial" not in w]
+        page.warnings.append(f"serial {serial} set by page_serials{read}")
+        page.serial = serial
+
+
 def scan_stack(pdf_path: Path) -> list[ScannedPage]:
     """Read the codes on every page of one scanned stack."""
     pages = []
@@ -574,6 +591,7 @@ def scan_stack(pdf_path: Path) -> list[ScannedPage]:
         if pages:
             find_form_on_first_page(pdf_path, doc, pages[0])
     mark_form_backs(pages)
+    apply_page_serials(pages)
     inferred = infer_missing_serials(
         [p.serial for p in pages], [p.aztec is not None for p in pages]
     )

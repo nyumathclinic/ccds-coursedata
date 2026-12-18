@@ -7,6 +7,7 @@ import pytest
 from coursedata.dataset.artifacts import (
     Exam,
     apply_file_cover,
+    apply_page_serials,
     TESTING_CENTER_FILE,
     ScannedPage,
     assign_pages,
@@ -663,3 +664,19 @@ def test_apply_file_cover():
     barcoded = Exam(key="serial:1", label="(1) E1.pdf", pages=[])
     apply_file_cover(barcoded, table)
     assert barcoded.cover_override is None
+
+
+def test_apply_page_serials():
+    def page(index, serial, warnings=()):
+        return ScannedPage(
+            source=Path("scan.pdf"), index=index, serial=serial, aztec=None,
+            bubblesheet=False, image=b"", blank=False, warnings=list(warnings),
+        )
+
+    unread, misread, fine, other = page(0, None), page(1, "1229"), page(2, "1115"), page(3, None)
+    table = {"scan.pdf:1": "1113", "scan.pdf:2": "1115", "scan.pdf:3": "1115", "other.pdf:4": "9"}
+    apply_page_serials([unread, misread, fine, other], table)
+    assert unread.serial == "1113" and unread.warnings == ["serial 1113 set by page_serials"]
+    assert misread.serial == "1115" and misread.warnings == ["serial 1115 set by page_serials (read 1229)"]
+    assert fine.serial == "1115" and not fine.warnings  # already right: untouched
+    assert other.serial is None and not other.warnings  # another file's page 4
