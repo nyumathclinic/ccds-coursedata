@@ -320,6 +320,40 @@ def test_publish_dashboard_commands(monkeypatch, tmp_path):
     assert rsync[-2:] == [f"{public}/", "u@h.edu:/web/u/g/t1/"]
 
 
+def test_publish_dashboard_publish_path(monkeypatch, tmp_path):
+    exam = _exam(publish_path="final-120")
+    monkeypatch.setattr(grading, "PROCESSED_GRADING_DIR", tmp_path)
+    monkeypatch.setattr(grading, "load_exam", lambda key=None: exam)
+    monkeypatch.setattr(
+        grading,
+        "GRADING_CONFIG",
+        {"publish": {"host": "h.edu", "user": "u", "remote_dir": "/web/u/g", "url": "https://h.edu/~u/g",
+                     "viewers": ["u"]}},
+    )  # fmt: skip
+    public = tmp_path / "t1" / "public"  # local files stay under the key
+    public.mkdir(parents=True)
+    (public / "index.html").write_text("<html></html>")
+    run = FakeRun()
+    assert grading.publish_dashboard(run=run) == "https://h.edu/~u/g/final-120/"
+    ssh, rsync = run.calls
+    assert "mkdir -p /web/u/g/final-120" in ssh[-1]
+    assert rsync[-1] == "u@h.edu:/web/u/g/final-120/"
+
+
+def test_publish_path_default_and_validation(monkeypatch):
+    assert _exam().publish_path == "t1"
+    cfg = {"roster": "*.csv", "course": "1", "parts": [{"name": "MC", "containers": ["10"]}]}
+    monkeypatch.setattr(grading, "GRADING_CONFIG", {"final": {**cfg, "publish_path": "final-120"}})
+    assert grading.load_exam("final").publish_path == "final-120"
+    for bad in ("../x", "a/b", "", " x"):
+        monkeypatch.setattr(grading, "GRADING_CONFIG", {"final": {**cfg, "publish_path": bad}})
+        if bad == "":
+            assert grading.load_exam("final").publish_path == "final"
+        else:
+            with pytest.raises(ValueError):
+                grading.load_exam("final")
+
+
 def test_ensure_connection(monkeypatch, tmp_path):
     monkeypatch.setattr(grading, "CONTROL_DIR", tmp_path / "cm")
     target = grading.PublishTarget(host="h.edu", remote_dir="/r", viewers=["u"], user="u")

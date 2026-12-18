@@ -8,6 +8,7 @@ free response), each made of one or more Gradescope assignment containers (versi
     course = "1350932"                                   # Gradescope course of every part
     roster = "MATH-UA_122.016_021_*_roster.csv"          # in RAW_DATA_DIR/gradescope/rosters/<date>/
     deadline = "2026-10-20T17:00"                        # optional: flags problems falling behind
+    publish_path = "ch5-6-122"                           # optional: published folder (default: the key)
 
     [[tool.coursedata.gradescope.grading.ch5-6.parts]]
     name = "MC"
@@ -55,7 +56,8 @@ parts), which can be published to a web host over SSH with access limited by NYU
     [tool.coursedata.gradescope.grading.publish]
     host = "access.cims.nyu.edu"
     user = "mpl5"
-    remote_dir = "/web/mpl5/grading"          # each exam goes in <remote_dir>/<exam>/
+    remote_dir = "/web/mpl5/grading"          # each exam goes in <remote_dir>/<exam>/, or in
+                                              # <remote_dir>/<publish_path>/ if the exam sets one
     url = "https://cims.nyu.edu/~mpl5/grading"
     viewers = ["mpl5", "abc123"]              # NetIDs allowed by the generated .htaccess (uid claim)
 
@@ -139,6 +141,10 @@ class Exam:
     deadline: Optional[datetime] = None
     homework: dict[str, list[HomeworkProblem]] = field(default_factory=dict)
     spotcheck: Optional[SpotCheckConfig] = None  # rubric spot checks; see spotcheck.py
+    publish_path: str = ""  # folder under the publish remote_dir/url; default: the key
+
+    def __post_init__(self) -> None:
+        self.publish_path = self.publish_path or self.key
 
     @property
     def raw_dir(self) -> Path:
@@ -224,9 +230,13 @@ def load_exam(key: Optional[str] = None) -> Exam:
     spot = None if spot is None else SpotCheckConfig.from_config(spot, key)
     if spot is not None and spot.parts is not None and set(spot.parts) - set(names):
         raise ValueError(f"{where}.spotcheck parts {spot.parts} are not all among the parts {names}")
+    publish_path = str(cfg.get("publish_path") or key)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", publish_path):
+        raise ValueError(f"{where}.publish_path must be one folder name (letters, digits, . _ -): {publish_path!r}")
     return Exam(
         key=key,
         title=str(cfg.get("title") or key),
+        publish_path=publish_path,
         roster=str(require(cfg, "roster", where)),
         parts=parts,
         graders=graders,
@@ -1298,7 +1308,7 @@ def publish_dashboard(exam_key: Optional[str] = None, run=subprocess.run) -> str
     for path in public_dir.iterdir():
         path.chmod(0o711 if path.is_dir() else 0o644)
 
-    remote = f"{target.remote_dir}/{exam.key}"
+    remote = f"{target.remote_dir}/{exam.publish_path}"
     batch = ["-o", "BatchMode=yes"]
     run(
         [
@@ -1315,7 +1325,7 @@ def publish_dashboard(exam_key: Optional[str] = None, run=subprocess.run) -> str
         ],
         check=True,
     )  # fmt: skip
-    where = f"{target.url}/{exam.key}/" if target.url else f"{target.destination}:{remote}/"
+    where = f"{target.url}/{exam.publish_path}/" if target.url else f"{target.destination}:{remote}/"
     logger.success(f"Published the '{exam.title}' dashboard to {where}")
     return where
 
